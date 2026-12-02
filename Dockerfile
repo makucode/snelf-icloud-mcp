@@ -2,7 +2,7 @@ FROM node:22-alpine
 
 ARG ICLOUD_MCP_VERSION=v1.2.0
 ARG ICLOUD_MCP_SHA256=1480f24a76f84f6e7b97d4c1b626c2b25a87bd9a73d2d58a700e0180fdf0bc0c
-ARG SUPERGATEWAY_VERSION=3.2.0
+ARG SUPERGATEWAY_VERSION=4.4.0
 
 RUN apk add --no-cache ca-certificates wget tar \
     && npm install -g "supergateway@${SUPERGATEWAY_VERSION}"
