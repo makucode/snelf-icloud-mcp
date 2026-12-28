@@ -1,0 +1,129 @@
+name: Validate image
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Build image and verify pinned release archive
+        run: docker build --tag snelf-icloud-mcp:pr .
+
+      - name: Check binary version
+        run: docker run --rm --entrypoint /usr/local/bin/icloud-mcp snelf-icloud-mcp:pr -version
+
+      - name: Start isolated read-only sidecar
+        run: |
+          docker run -d --name icloud-mcp-smoke --network none \
+            -e ICLOUD_EMAIL=ci@example.com \
+            -e ICLOUD_PASSWORD=abcd-efgh-ijkl-mnop \
+            -e ICLOUD_MCP_READ_ONLY=true \
+            -e ICLOUD_MCP_PERMISSIONS=calendar.read,contacts.read \
+            -e ICLOUD_MCP_ENABLE_CONTACTS=true \
+            -e ICLOUD_MCP_ENABLE_MAIL=false \
+            snelf-icloud-mcp:pr
+
+          for attempt in $(seq 1 30); do
+            if docker exec icloud-mcp-smoke wget -q -O /dev/null http://127.0.0.1:8000/healthz; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Verify MCP initialization and read-only tools
+        run: |
+          docker exec -i icloud-mcp-smoke node --input-type=module - <<'JS'
+          import assert from 'node:assert/strict';
+
+          const url = 'http://127.0.0.1:8000/mcp';
+          let session;
+          let protocol;
+
+          async function post(method, id, params) {
+            const headers = {
+              'Content-Type': 'application/json',
+              'Accept': 'application/json, text/event-stream',
+            };
+            if (session) headers['Mcp-Session-Id'] = session;
+            if (protocol) headers['MCP-Protocol-Version'] = protocol;
+
+            const response = await fetch(url, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ jsonrpc: '2.0', method, id, params }),
+              signal: AbortSignal.timeout(10000),
+            });
+            assert.ok(response.ok, 'HTTP ' + response.status + ' for ' + method);
+            session = response.headers.get('mcp-session-id') ?? session;
+
+            if (id === undefined) {
+              await response.body?.cancel();
+              return;
+            }
+
+            let message;
+            if (response.headers.get('content-type')?.includes('application/json')) {
+              message = await response.json();
+            } else {
+              assert.ok(response.headers.get('content-type')?.includes('text/event-stream'));
+              const decoder = new TextDecoder();
+              let pending = '';
+              for await (const chunk of response.body) {
+                pending += decoder.decode(chunk, { stream: true });
+                let end;
+                while ((end = pending.indexOf('\n')) !== -1) {
+                  const line = pending.slice(0, end).trim();
+                  pending = pending.slice(end + 1);
+                  if (!line.startsWith('data:')) continue;
+                  const packet = JSON.parse(line.slice(5).trim());
+                  if (packet.id === id) {
+                    message = packet;
+                    break;
+                  }
+                }
+                if (message) break;
+              }
+            }
+            assert.equal(message?.id, id, 'Missing JSON-RPC response for ' + method);
+            assert.ok(!message.error, 'JSON-RPC error for ' + method);
+            return message.result;
+          }
+
+          const init = await post('initialize', 1, {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'sidecar-smoke', version: '1.0' },
+          });
+          protocol = init.protocolVersion;
+          assert.equal(typeof protocol, 'string');
+          await post('notifications/initialized');
+
+          const result = await post('tools/list', 2, {});
+          const names = result.tools.map(tool => tool.name).sort();
+          const expected = [
+            'icloud_capabilities',
+            'calendar_capabilities', 'list_calendars', 'search_events',
+            'get_event', 'get_calendar_changes', 'find_free_slots', 'validate_event',
+            'list_address_books', 'search_contacts', 'get_contact',
+            'get_contact_changes', 'list_contact_groups', 'get_contact_group',
+          ].sort();
+          assert.deepEqual(names, expected);
+          const search = result.tools.find(tool => tool.name === 'search_events');
+          assert.ok(search.inputSchema.properties.start);
+          assert.ok(search.inputSchema.properties.end);
+          console.log('MCP protocol:', protocol);
+          console.log('Read-only tools:', names.join(', '));
+          JS
+
+      - name: Remove smoke-test container
+        if: always()
+        run: docker rm -f icloud-mcp-smoke 2>/dev/null || true
